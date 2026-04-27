@@ -1,11 +1,8 @@
 use anyhow::Result;
-use kafka_backup_core::storage::{
-    create_backend, FilesystemBackend, StorageBackend, StorageBackendConfig,
-};
 use kafka_backup_core::BackupManifest;
-use std::path::PathBuf;
-use std::sync::Arc;
 use tracing::info;
+
+use super::storage::open_storage;
 
 pub async fn run(path: &str, backup_id: Option<&str>) -> Result<()> {
     let storage = open_storage(path)?;
@@ -70,13 +67,4 @@ pub async fn run(path: &str, backup_id: Option<&str>) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn open_storage(path: &str) -> Result<Arc<dyn StorageBackend>> {
-    if path.contains("://") {
-        let config = StorageBackendConfig::from_url(path)?;
-        Ok(create_backend(&config)?)
-    } else {
-        Ok(Arc::new(FilesystemBackend::new(PathBuf::from(path))))
-    }
 }
