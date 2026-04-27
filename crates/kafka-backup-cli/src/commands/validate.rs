@@ -1,12 +1,13 @@
 use anyhow::Result;
 use kafka_backup_core::segment::SegmentReader;
-use kafka_backup_core::storage::{FilesystemBackend, StorageBackend};
 use kafka_backup_core::BackupManifest;
-use std::path::PathBuf;
 use tracing::{error, info, warn};
+
+use super::storage::open_storage;
 
 #[derive(Debug, Default)]
 struct ValidationReport {
+    manifest_loaded: bool,
     segments_checked: usize,
     segments_valid: usize,
     segments_missing: usize,
@@ -17,7 +18,10 @@ struct ValidationReport {
 
 impl ValidationReport {
     fn is_valid(&self) -> bool {
-        self.segments_missing == 0 && self.segments_corrupted == 0
+        self.manifest_loaded
+            && self.segments_missing == 0
+            && self.segments_corrupted == 0
+            && self.issues.is_empty()
     }
 
     fn print(&self) {
@@ -47,7 +51,7 @@ impl ValidationReport {
 pub async fn run(path: &str, backup_id: &str, deep: bool) -> Result<()> {
     info!("Validating backup: {} (deep={})", backup_id, deep);
 
-    let storage = FilesystemBackend::new(PathBuf::from(path));
+    let storage = open_storage(path)?;
     let mut report = ValidationReport::default();
 
     // Load manifest
@@ -63,6 +67,7 @@ pub async fn run(path: &str, backup_id: &str, deep: bool) -> Result<()> {
             return Ok(());
         }
     };
+    report.manifest_loaded = true;
 
     let manifest: BackupManifest = match serde_json::from_slice(&manifest_data) {
         Ok(m) => m,
