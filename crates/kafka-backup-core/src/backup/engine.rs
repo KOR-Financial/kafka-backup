@@ -1,10 +1,12 @@
 //! Backup engine orchestration.
 
 use bytes::Bytes;
+use futures::{stream::FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex, Semaphore};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
@@ -26,6 +28,7 @@ pub struct BackupEngine {
     router: Arc<PartitionLeaderRouter>,
     storage: Arc<dyn StorageBackend>,
     manifest: Arc<Mutex<BackupManifest>>,
+    manifest_sync: Arc<ManifestSync>,
     metrics: Arc<PerformanceMetrics>,
     prometheus_metrics: Option<Arc<PrometheusMetrics>>,
     health: Arc<HealthCheck>,
@@ -125,13 +128,24 @@ impl BackupEngine {
             None
         };
 
+        let manifest = Arc::new(Mutex::new(manifest));
+        let manifest_sync_interval =
+            Duration::from_secs(backup_opts.checkpoint_interval_secs.max(1));
+        let manifest_sync = Arc::new(ManifestSync::new(
+            storage.clone(),
+            manifest.clone(),
+            config.backup_id.clone(),
+            manifest_sync_interval,
+        ));
+
         let (shutdown_tx, _) = broadcast::channel(1);
 
         Ok(Self {
             config,
             router,
             storage,
-            manifest: Arc::new(Mutex::new(manifest)),
+            manifest,
+            manifest_sync,
             metrics,
             prometheus_metrics,
             health,
@@ -185,7 +199,12 @@ impl BackupEngine {
 
         self.health.job_completed();
 
-        if result.is_err() {
+        if let Err(e) = &result {
+            warn!(
+                "Backup exited with error, attempting best-effort manifest save: {}",
+                e
+            );
+            self.save_manifest_best_effort("backup error").await;
             self.metrics.record_error();
         }
 
@@ -263,7 +282,7 @@ impl BackupEngine {
                     None
                 };
 
-            let mut all_handles = Vec::new();
+            let mut all_handles = FuturesUnordered::new();
 
             for topic_meta in &topics_metadata {
                 let topic = &topic_meta.name;
@@ -313,6 +332,7 @@ impl BackupEngine {
                         router: Arc::clone(&self.router),
                         storage: self.storage.clone(),
                         manifest: self.manifest.clone(),
+                        manifest_sync: self.manifest_sync.clone(),
                         backup_id: self.config.backup_id.clone(),
                         options: self.config.backup.clone().unwrap_or_default(),
                         metrics: Arc::clone(&self.metrics),
@@ -344,20 +364,27 @@ impl BackupEngine {
             );
 
             // Wait for ALL partitions across ALL topics to complete,
-            // but allow interruption by shutdown signal for graceful exit
+            // but allow interruption by shutdown signal for graceful exit. While
+            // waiting, periodically persist a partial manifest so long-running
+            // continuous cycles don't leave durable segments without metadata.
             let mut shutdown_join_rx = self.shutdown_receiver();
+            let total_tasks = all_handles.len();
+            let mut completed_tasks = 0usize;
+            let mut error_count = 0usize;
+            let mut manifest_tick = tokio::time::interval(Duration::from_secs(
+                backup_opts.checkpoint_interval_secs.max(1),
+            ));
+            manifest_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-            tokio::select! {
-                results = futures::future::join_all(all_handles) => {
-                    let total_tasks = results.len();
-
-                    let mut error_count = 0;
-                    for result in results {
+            while completed_tasks < total_tasks {
+                tokio::select! {
+                    result = all_handles.next() => {
+                        completed_tasks += 1;
                         match result {
-                            Ok((topic, partition, Ok(_))) => {
+                            Some(Ok((topic, partition, Ok(_)))) => {
                                 debug!("Completed backup of {}:{}", topic, partition);
                             }
-                            Ok((topic, partition, Err(e))) => {
+                            Some(Ok((topic, partition, Err(e)))) => {
                                 error!("Error backing up {}:{}: {}", topic, partition, e);
                                 error_count += 1;
                                 self.metrics.record_error();
@@ -367,7 +394,7 @@ impl BackupEngine {
                                     prom.record_error(&self.config.backup_id, error_type);
                                 }
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 error!("Task join error: {}", e);
                                 error_count += 1;
                                 // Record as unknown error
@@ -375,25 +402,31 @@ impl BackupEngine {
                                     prom.record_error(&self.config.backup_id, ErrorType::Unknown);
                                 }
                             }
+                            None => break,
                         }
                     }
-
-                    if error_count > 0 {
-                        error!(
-                            "{} of {} partition backup tasks failed",
-                            error_count, total_tasks
-                        );
-                        return Err(Error::Io(std::io::Error::other(format!(
-                            "{} of {} partitions failed to backup",
-                            error_count, total_tasks
-                        ))));
+                    _ = manifest_tick.tick() => {
+                        self.save_manifest_best_effort("periodic manifest sync").await;
+                    }
+                    _ = shutdown_join_rx.recv() => {
+                        info!("Shutdown signal received during backup cycle, finalizing...");
+                        self.finalize().await?;
+                        return Ok(());
                     }
                 }
-                _ = shutdown_join_rx.recv() => {
-                    info!("Shutdown signal received during backup cycle, finalizing...");
-                    self.finalize().await?;
-                    return Ok(());
-                }
+            }
+
+            if error_count > 0 {
+                error!(
+                    "{} of {} partition backup tasks failed",
+                    error_count, total_tasks
+                );
+                self.save_manifest_best_effort("partition task failure")
+                    .await;
+                return Err(Error::Io(std::io::Error::other(format!(
+                    "{} of {} partitions failed to backup",
+                    error_count, total_tasks
+                ))));
             }
 
             // Checkpoint offsets
@@ -404,7 +437,7 @@ impl BackupEngine {
                 self.health.mark_healthy("checkpointing");
             }
 
-            // Save manifest periodically
+            // Save manifest at the end of a completed cycle.
             self.save_manifest().await?;
 
             // Optionally snapshot consumer group offsets (Issue #67 bug 5/6)
@@ -537,8 +570,46 @@ impl BackupEngine {
     /// segments (same key or same start_offset) are deduplicated — the stored entry
     /// wins on conflict.
     async fn save_manifest(&self) -> Result<()> {
+        self.manifest_sync.save().await
+    }
+
+    async fn save_manifest_best_effort(&self, reason: &str) {
+        if let Err(e) = self.save_manifest().await {
+            warn!("Failed to save manifest during {}: {}", reason, e);
+        }
+    }
+}
+
+struct ManifestSync {
+    storage: Arc<dyn StorageBackend>,
+    manifest: Arc<Mutex<BackupManifest>>,
+    backup_id: String,
+    min_interval: Duration,
+    last_save: Mutex<Instant>,
+}
+
+impl ManifestSync {
+    fn new(
+        storage: Arc<dyn StorageBackend>,
+        manifest: Arc<Mutex<BackupManifest>>,
+        backup_id: String,
+        min_interval: Duration,
+    ) -> Self {
+        let now = Instant::now();
+        let last_save = now.checked_sub(min_interval).unwrap_or(now);
+
+        Self {
+            storage,
+            manifest,
+            backup_id,
+            min_interval,
+            last_save: Mutex::new(last_save),
+        }
+    }
+
+    async fn save(&self) -> Result<()> {
         let current = self.manifest.lock().await.clone();
-        let key = format!("{}/manifest.json", self.config.backup_id);
+        let key = format!("{}/manifest.json", self.backup_id);
 
         // Load existing manifest and merge; fall back to current-only on any error
         let merged = match self.storage.get(&key).await {
@@ -554,11 +625,22 @@ impl BackupEngine {
 
         let manifest_json = serde_json::to_string_pretty(&merged)?;
         self.storage.put(&key, Bytes::from(manifest_json)).await?;
+        *self.last_save.lock().await = Instant::now();
         debug!("Saved manifest to {} ({} topics)", key, merged.topics.len());
 
         Ok(())
     }
 
+    async fn save_if_due(&self) -> Result<()> {
+        if self.last_save.lock().await.elapsed() < self.min_interval {
+            return Ok(());
+        }
+
+        self.save().await
+    }
+}
+
+impl BackupEngine {
     /// Snapshot consumer group committed offsets to storage.
     ///
     /// Queries every broker individually (KRaft-safe), fetches committed offsets for
@@ -712,6 +794,7 @@ struct BackupPartitionContext {
     router: Arc<PartitionLeaderRouter>,
     storage: Arc<dyn StorageBackend>,
     manifest: Arc<Mutex<BackupManifest>>,
+    manifest_sync: Arc<ManifestSync>,
     backup_id: String,
     options: BackupOptions,
     metrics: Arc<PerformanceMetrics>,
@@ -880,6 +963,7 @@ impl BackupPartitionContext {
                     let key = self.segment_key(seg_start);
                     if let Some(segment_metadata) = segment_writer.flush(&key).await? {
                         self.add_segment_to_manifest(segment_metadata).await;
+                        self.manifest_sync.save_if_due().await?;
                         segments_written += 1;
                     }
                 }
@@ -930,6 +1014,7 @@ impl BackupPartitionContext {
             let key = self.segment_key(seg_start);
             if let Some(segment_metadata) = segment_writer.flush(&key).await? {
                 self.add_segment_to_manifest(segment_metadata).await;
+                self.manifest_sync.save_if_due().await?;
                 segments_written += 1;
             }
         }
