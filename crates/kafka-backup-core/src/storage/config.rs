@@ -123,6 +123,12 @@ impl StorageBackendConfig {
         match parsed.scheme() {
             "s3" | "s3a" => {
                 let bucket = parsed.host_str().unwrap_or_default().to_string();
+                let prefix = parsed.path().trim_start_matches('/').trim_end_matches('/');
+                let prefix = if prefix.is_empty() {
+                    None
+                } else {
+                    Some(prefix.to_string())
+                };
                 let region = parsed
                     .query_pairs()
                     .find(|(k, _)| k == "region")
@@ -143,7 +149,7 @@ impl StorageBackendConfig {
                     endpoint,
                     access_key: std::env::var("AWS_ACCESS_KEY_ID").ok(),
                     secret_key: std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
-                    prefix: None,
+                    prefix,
                     path_style,
                     allow_http: false,
                 })
@@ -215,9 +221,28 @@ mod tests {
     fn test_s3_url_parsing() {
         let config = StorageBackendConfig::from_url("s3://my-bucket?region=us-west-2").unwrap();
         match config {
-            StorageBackendConfig::S3 { bucket, region, .. } => {
+            StorageBackendConfig::S3 {
+                bucket,
+                region,
+                prefix,
+                ..
+            } => {
                 assert_eq!(bucket, "my-bucket");
                 assert_eq!(region, Some("us-west-2".to_string()));
+                assert_eq!(prefix, None);
+            }
+            _ => panic!("Expected S3 config"),
+        }
+    }
+
+    #[test]
+    fn test_s3_url_parsing_with_prefix() {
+        let config =
+            StorageBackendConfig::from_url("s3://my-bucket/kafka-backup/dev-int/").unwrap();
+        match config {
+            StorageBackendConfig::S3 { bucket, prefix, .. } => {
+                assert_eq!(bucket, "my-bucket");
+                assert_eq!(prefix, Some("kafka-backup/dev-int".to_string()));
             }
             _ => panic!("Expected S3 config"),
         }
